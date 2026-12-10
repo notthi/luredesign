@@ -118,6 +118,7 @@
 <header id="topbar">
   <div class="brand">🎣 lureworld<span class="tag">ブラウザでルアーをデザインして、3Dプリントで実釣へ</span></div>
   <nav>
+    <a href="order.html">🛒 プリント注文</a>
     <a href="gallery.html">🌏 ギャラリー</a>
   </nav>
 </header>
@@ -269,6 +270,12 @@
       <a href="gallery.html" style="display:block;text-align:center;margin-top:10px;padding:8px;background:var(--panel);border:1px solid #3d4d61;border-radius:6px;color:var(--accent);font-size:12px;text-decoration:none">🌏 公開ギャラリーを見る</a>
     </div>
 
+    <div class="section" id="orderSection">
+      <h2>プリント注文</h2>
+      <button id="buyBtn" style="width:100%;background:var(--accent);color:#06283c;font-weight:bold;border:none;padding:11px">🛒 この形でプリントを注文する</button>
+      <div class="note" id="buyNote">作った形をそのまま、無塗装のボディで1個から印刷してお届けします。ログインなしで注文できます。<a href="order.html" style="color:var(--accent)">くわしく</a></div>
+    </div>
+
     <div class="section">
       <h2>出力</h2>
       <div class="radio2">
@@ -284,7 +291,8 @@
 
     <div style="text-align:center;font-size:11px;color:var(--sub);padding:4px 0 12px">
       <a href="terms.html" style="color:var(--sub)">利用規約</a> ・
-      <a href="privacy.html" style="color:var(--sub)">プライバシーポリシー</a>
+      <a href="privacy.html" style="color:var(--sub)">プライバシーポリシー</a> ・
+      <a href="tokushoho.html" style="color:var(--sub)">特定商取引法に基づく表記</a>
     </div>
   </div>
 </div>
@@ -2140,6 +2148,164 @@ renderer.setAnimationLoop(() => {
   }
   renderer.render(scene, camera);
 });
+
+/* ================= プリント注文(プリント代行) ================= */
+// 受付の設定。stripeLink が空のあいだは「受付準備中」になり、支払いへは進めない。
+const ORDER = {
+  stripeLink: '',        // Stripeの支払いリンク(https://buy.stripe.com/...)。公開の可否が決まってから入れる
+  priceYen: 2200,        // 1個あたり・税込・送料込み(案)
+  leadDays: 10,          // 支払いから発送までの目安(日)
+  maxLength: 150,        // 受け付ける全長の上限(mm)
+};
+
+// 注文コード: 形のパラメータだけを短い文字列にする(色は無塗装のため含めない)。
+// Stripeの client_reference_id(英数字・-・_、200文字まで)にそのまま入る形にしている。
+// v1_ + 各値×1000の36進数を _ でつなぎ、負の値は先頭に N。最後にフラグと浮力用ウェイト。
+const ORDER_CODE_VER = 'v1';
+function orderKeys() {
+  const ks = [];
+  for (const g of Object.values(PARAM_DEFS)) for (const p of g) ks.push(p.key);
+  return ks;
+}
+function enc36(v) {
+  const n = Math.round(v * 1000);
+  return (n < 0 ? 'N' : '') + Math.abs(n).toString(36);
+}
+function dec36(t) {
+  const neg = t.startsWith('N');
+  const n = parseInt(neg ? t.slice(1) : t, 36);
+  return (neg ? -n : n) / 1000;
+}
+function encodeOrderCode() {
+  const vals = orderKeys().map(k => enc36(state[k]));
+  const water = document.querySelector('input[name=water]:checked')?.value === '1.025';
+  const flags = (state.lipOn ? 1 : 0) | (state.hollow ? 2 : 0) | (state.cupOn ? 4 : 0)
+              | (state.jointOn ? 8 : 0) | (state.lipMode === 'separate' ? 16 : 0) | (water ? 32 : 0);
+  vals.push(flags.toString(36));
+  vals.push(enc36(parseFloat($('ballast').value) || 0));
+  return `${ORDER_CODE_VER}_${vals.join('_')}`;
+}
+function decodeOrderCode(code) {
+  const parts = String(code).split('_');
+  if (parts[0] !== ORDER_CODE_VER) throw new Error('注文コードの版が違う');
+  const keys = orderKeys();
+  if (parts.length !== keys.length + 3) throw new Error('注文コードの長さが合わない');
+  const params = {};
+  keys.forEach((k, i) => { params[k] = dec36(parts[i + 1]); });
+  const flags = parseInt(parts[keys.length + 1], 36);
+  params.lipOn = !!(flags & 1);
+  params.hollow = !!(flags & 2);
+  params.cupOn = !!(flags & 4);
+  params.jointOn = !!(flags & 8);
+  params.lipMode = (flags & 16) ? 'separate' : 'integrated';
+  params.water = (flags & 32) ? '1.025' : '1.000';
+  params.ballast = dec36(parts[keys.length + 2]);
+  return params;
+}
+
+function lureTypeLabel() {
+  return state.cupOn ? 'ポッパー' : !state.lipOn ? 'ペンシル・トップ' : state.lipAngle >= 45 ? 'クランク' : 'ミノー';
+}
+
+function snapshotDataUrl(w, h) {
+  try {
+    renderer.render(scene, camera);
+    const src = renderer.domElement;
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#10151c';
+    ctx.fillRect(0, 0, w, h);
+    const sc = Math.min(w / src.width, h / src.height);
+    const dw = src.width * sc, dh = src.height * sc;
+    ctx.drawImage(src, (w - dw) / 2, (h - dh) / 2, dw, dh);
+    return c.toDataURL('image/jpeg', 0.85);
+  } catch (e) { return null; }
+}
+
+function showBuyDialog() {
+  const old = document.getElementById('buyOverlay');
+  if (old) old.remove();
+  const code = encodeOrderCode();
+  const ready = /^https:\/\/buy\.stripe\.com\//.test(ORDER.stripeLink);
+  const tooLong = state.length > ORDER.maxLength;
+  const lip = !state.lipOn ? 'なし'
+    : `${state.lipLen}×${state.lipWidth}mm・${state.lipAngle}°（${state.lipMode === 'separate' ? '別体：ボディのスリットのみ。リップ板は付きません' : 'ボディと一体で印刷'}）`;
+  const rows = [
+    ['タイプ', `${lureTypeLabel()}${state.jointOn ? '（ジョイント）' : ''}`],
+    ['大きさ', `全長 ${state.length}mm ／ 高さ ${state.height}mm ／ 幅 ${state.width}mm`],
+    ['リップ', lip],
+    ['浮力の目安', $('buoyBadge').innerText || '—'],
+  ];
+  const ov = document.createElement('div');
+  ov.id = 'buyOverlay';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(5,8,12,0.82);z-index:30;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto';
+  const box = document.createElement('div');
+  box.style.cssText = 'background:var(--panel);border:1px solid #3d4d61;border-radius:14px;max-width:560px;width:100%;padding:18px;color:var(--text);font-size:13.5px;line-height:1.7';
+  const img = snapshotDataUrl(960, 480);
+  const esc = t => String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <b style="font-size:16px">この形でプリントを注文</b>
+      <button id="buyClose" style="background:none;border:none;color:var(--sub);font-size:20px;cursor:pointer">✕</button>
+    </div>
+    ${img ? `<img src="${img}" alt="注文する形" style="width:100%;border-radius:8px;display:block;margin-bottom:10px;background:#0c1117">` : ''}
+    <table style="width:100%;border-collapse:collapse;margin-bottom:10px">
+      ${rows.map(([k, v]) => `<tr><td style="color:var(--sub);padding:3px 8px 3px 0;white-space:nowrap;vertical-align:top">${esc(k)}</td><td style="padding:3px 0">${esc(v)}</td></tr>`).join('')}
+    </table>
+    <div style="background:var(--panel2);border-radius:8px;padding:10px 12px;margin-bottom:10px">
+      <div><b style="font-size:18px">${ORDER.priceYen.toLocaleString('ja-JP')}円</b>（1個・税込・送料込み）</div>
+      <div style="color:var(--sub)">お支払いから${ORDER.leadDays}日以内に発送します。</div>
+    </div>
+    <ul style="padding-left:1.3em;margin-bottom:10px;color:var(--sub);font-size:12.5px">
+      <li>届くのは無塗装のボディです（素材はPETG）。フック・ヒートン・スプリットリング・ウェイト・塗装は含みません。</li>
+      <li>泳ぎや浮力の数値は形からの目安で、実物とは違うことがあります。</li>
+      <li>印刷が難しい形のときは、作る前にメールでご連絡し、全額お返しします。</li>
+    </ul>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:12px">
+      注文コード（お問い合わせのときにお伝えください）<br>
+      <code style="font-size:11px;word-break:break-all;color:var(--text)">${esc(code)}</code>
+    </div>
+    ${tooLong ? `<div style="color:#f87171;margin-bottom:10px">全長${ORDER.maxLength}mmを超える形は受け付けていません。</div>` : ''}
+    <button id="buyGo" style="width:100%;padding:12px;border:none;border-radius:8px;font-weight:bold;font-size:14px;cursor:pointer;background:var(--accent);color:#06283c" ${ready && !tooLong ? '' : 'disabled'}>
+      ${ready ? 'お支払いへ進む（Stripe）' : '受付準備中です'}
+    </button>
+    <div style="font-size:11.5px;color:var(--sub);margin-top:8px;text-align:center">
+      お届け先とお支払いは次の画面（Stripe）で入力します。
+      <a href="order.html" style="color:var(--accent)">ご案内</a> ・
+      <a href="terms.html#print" style="color:var(--accent)">利用規約</a> ・
+      <a href="tokushoho.html" style="color:var(--accent)">特定商取引法に基づく表記</a>
+    </div>`;
+  ov.appendChild(box);
+  ov.addEventListener('click', e => { if (e.target === ov) ov.remove(); });
+  document.body.appendChild(ov);
+  document.getElementById('buyClose').addEventListener('click', () => ov.remove());
+  const go = document.getElementById('buyGo');
+  if (!ready || tooLong) go.style.opacity = '0.5';
+  go.addEventListener('click', () => {
+    if (!ready || tooLong) return;
+    const u = new URL(ORDER.stripeLink);
+    u.searchParams.set('client_reference_id', code);
+    location.href = u.toString();
+  });
+}
+$('buyBtn').addEventListener('click', showBuyDialog);
+if (!/^https:\/\/buy\.stripe\.com\//.test(ORDER.stripeLink)) {
+  $('buyNote').innerHTML = 'プリント代行は受付準備中です。<a href="order.html" style="color:var(--accent)">ご案内</a>';
+}
+
+// ?order=<注文コード> で注文された形を復元する(製作側の確認用)
+(function loadOrderFromUrl() {
+  const code = new URLSearchParams(location.search).get('order');
+  if (!code) return;
+  try {
+    applyDesign(decodeOrderCode(code), {});
+    $('designName').value = `注文 ${code.slice(3, 15)}`;
+    cloudMsg('注文コードから形を復元した。STLダウンロードでそのまま印刷できる。');
+  } catch (e) {
+    cloudMsg(`注文コードを読めなかった: ${e.message}`);
+  }
+})();
 </script>
 </body>
 </html>
